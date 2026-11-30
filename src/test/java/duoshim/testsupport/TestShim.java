@@ -1,6 +1,7 @@
 package duoshim.testsupport;
 
 import duoshim.ShimContext;
+import duoshim.cluster.PeerClient;
 import duoshim.config.ConfigException;
 import duoshim.config.ShimConfig;
 import duoshim.web.Audit;
@@ -22,8 +23,8 @@ public final class TestShim {
     public static final String SSPR_REDIRECT = "https://sspr.example.test/sspr/public/oauth";
     public static final String SSPR_RETURN = "https://sspr.example.test/sspr/public/forgottenpassword";
 
-    public final MutableClock clock = new MutableClock();
-    public final FakeDuo duo = new FakeDuo();
+    public final MutableClock clock;
+    public final FakeDuo duo;
     public final List<String> audit = new CopyOnWriteArrayList<>();
     public final ShimContext ctx;
 
@@ -32,8 +33,15 @@ public final class TestShim {
     }
 
     public TestShim(Properties props) {
+        this(props, new FakeDuo(), new MutableClock(), null);
+    }
+
+    /** A node of a test cluster: nodes share Duo and the clock, and reach each other through {@code peers}. */
+    public TestShim(Properties props, FakeDuo duo, MutableClock clock, PeerClient peers) {
+        this.duo = duo;
+        this.clock = clock;
         try {
-            ctx = new ShimContext(ShimConfig.fromProperties(props), duo, new Audit(audit::add), clock);
+            ctx = new ShimContext(ShimConfig.fromProperties(props), duo, new Audit(audit::add), clock, peers);
         } catch (ConfigException e) {
             throw new IllegalStateException(e);
         }

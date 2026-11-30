@@ -29,6 +29,27 @@ public final class FakeHttp {
         private final Map<String, String> headers = new HashMap<>();
         private final List<Cookie> cookies = new ArrayList<>();
         private String ip = "192.0.2.10";
+        private String method = "GET";
+        private String path;
+
+        /** Servlet path, for example /oauth/token (used by the cluster routing filter). */
+        public Req path(String path) {
+            this.path = path;
+            return this;
+        }
+
+        public Req method(String method) {
+            this.method = method;
+            return this;
+        }
+
+        public Req post(String path) {
+            return method("POST").path(path);
+        }
+
+        public Req get(String path) {
+            return method("GET").path(path);
+        }
 
         public Req param(String name, String value) {
             params.put(name, value);
@@ -63,6 +84,13 @@ public final class FakeHttp {
             return (HttpServletRequest) Proxy.newProxyInstance(FakeHttp.class.getClassLoader(),
                     new Class<?>[]{HttpServletRequest.class}, (proxy, m, args) -> switch (m.getName()) {
                         case "getParameter" -> params.get((String) args[0]);
+                        case "getParameterMap" -> {
+                            Map<String, String[]> m2 = new LinkedHashMap<>();
+                            params.forEach((k, v) -> m2.put(k, new String[]{v}));
+                            yield m2;
+                        }
+                        case "getMethod" -> method;
+                        case "getServletPath" -> path;
                         case "getHeader" -> headers.get(((String) args[0]).toLowerCase(Locale.ROOT));
                         case "getCookies" -> cookies.isEmpty() ? null : cookies.toArray(new Cookie[0]);
                         case "getRemoteAddr" -> ip;

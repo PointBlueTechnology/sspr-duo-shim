@@ -1,5 +1,6 @@
 package duoshim.config;
 
+import duoshim.cluster.ClusterConfig;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -50,6 +51,7 @@ public final class ShimConfig {
     private final Duration transactionTtl;
     private final boolean cookieSecure;
     private final int storeMaxEntries;
+    private final ClusterConfig cluster;
 
     private ShimConfig(Properties p, List<String> problems) {
         duoClientId = trimmed(p, "duo.clientId");
@@ -68,6 +70,7 @@ public final class ShimConfig {
         transactionTtl = Duration.ofSeconds(integerOrDefault(p, "transaction.ttlSeconds", 300, 30, problems));
         storeMaxEntries = integerOrDefault(p, "store.maxEntries", 10_000, 100, problems);
         cookieSecure = booleanOrDefault(p, "cookie.secure", true, problems);
+        cluster = ClusterConfig.parse(p, problems);
 
         String returnUrl = trimmed(p, "sspr.returnUrl");
         if (returnUrl == null && ssprRedirectUri != null && ssprRedirectUri.endsWith("/public/oauth")) {
@@ -153,6 +156,10 @@ public final class ShimConfig {
         }
         if (ssprClientSecret != null && ssprClientSecret.length() < MIN_SSPR_SECRET_LENGTH) {
             problems.add("sspr.clientSecret must be at least " + MIN_SSPR_SECRET_LENGTH + " characters (use a long random value)");
+        }
+        if (cluster != null && cluster.secret() != null
+                && (cluster.secret().equals(ssprClientSecret) || cluster.secret().equals(duoClientSecret))) {
+            problems.add("cluster.secret must be its own value, not the SSPR or Duo client secret");
         }
         if (userinfoAttribute.contains(",") || userinfoAttribute.chars().anyMatch(Character::isWhitespace)) {
             problems.add("userinfo.attribute must be a single attribute name");
@@ -244,6 +251,9 @@ public final class ShimConfig {
     public boolean cookieSecure() { return cookieSecure; }
     public int storeMaxEntries() { return storeMaxEntries; }
 
+    /** Active-active cluster settings, or null when this shim runs as a single node. */
+    public ClusterConfig cluster() { return cluster; }
+
     /** Safe summary for the startup log: no secrets. */
     @Override
     public String toString() {
@@ -254,6 +264,7 @@ public final class ShimConfig {
                 + ", ratelimit.perUsername=" + rateLimitPerUsername + ", ratelimit.sign.perIp=" + rateLimitSignPerIp
                 + ", ratelimit.grant.perIp=" + rateLimitGrantPerIp
                 + ", ratelimit.sign.failuresPerIp=" + rateLimitSignFailuresPerIp + ", transaction.ttlSeconds=" + transactionTtl.toSeconds()
-                + ", cookie.secure=" + cookieSecure + ", store.maxEntries=" + storeMaxEntries + "}";
+                + ", cookie.secure=" + cookieSecure + ", store.maxEntries=" + storeMaxEntries
+                + (cluster == null ? "" : ", " + cluster) + "}";
     }
 }

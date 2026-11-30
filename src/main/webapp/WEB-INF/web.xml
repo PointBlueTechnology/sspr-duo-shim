@@ -22,6 +22,19 @@
         <dispatcher>ERROR</dispatcher>
     </filter-mapping>
 
+    <!-- Cluster mode only (cluster.* settings): forwards each request to the node that owns its
+         state. A pass-through on a single node. Must come after securityHeaders. -->
+    <filter>
+        <filter-name>clusterRouting</filter-name>
+        <filter-class>duoshim.servlet.ClusterRoutingFilter</filter-class>
+    </filter>
+    <filter-mapping>
+        <filter-name>clusterRouting</filter-name>
+        <url-pattern>/oauth/*</url-pattern>
+        <url-pattern>/duo/callback</url-pattern>
+        <dispatcher>REQUEST</dispatcher>
+    </filter-mapping>
+
     <servlet>
         <servlet-name>sign</servlet-name>
         <servlet-class>duoshim.servlet.SignServlet</servlet-class>
