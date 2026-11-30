@@ -9,7 +9,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 
 /**
- * Thread-safe, single-use, time-limited store. {@link #put} returns a fresh 256-bit random key;
+ * Thread-safe, single-use, time-limited store. {@link #put} returns a fresh 256-bit random key
+ * (after an optional node prefix);
  * {@link #consume} removes the entry atomically, so a key can be redeemed at most once.
  * Entries are keyed by the SHA-256 digest of the key, never by the key itself.
  */
@@ -40,10 +41,20 @@ public final class ExpiringStore<V> {
     private final Duration ttl;
     private final int maxEntries;
     private final Clock clock;
+    private final String keyPrefix;
     private final ConcurrentHashMap<String, Entry<V>> entries = new ConcurrentHashMap<>();
     private final Object putLock = new Object();
 
     public ExpiringStore(String name, Duration ttl, int maxEntries, Clock clock) {
+        this(name, ttl, maxEntries, clock, "");
+    }
+
+    /**
+     * @param keyPrefix prepended to every key {@link #put} returns. In cluster mode it names the
+     *                  node that owns the entry (for example {@code "n1."}), so other nodes know
+     *                  where to forward a request that carries the key.
+     */
+    public ExpiringStore(String name, Duration ttl, int maxEntries, Clock clock, String keyPrefix) {
         if (ttl.isZero() || ttl.isNegative()) {
             throw new IllegalArgumentException("ttl must be positive");
         }
@@ -54,6 +65,7 @@ public final class ExpiringStore<V> {
         this.ttl = ttl;
         this.maxEntries = maxEntries;
         this.clock = Objects.requireNonNull(clock);
+        this.keyPrefix = Objects.requireNonNull(keyPrefix);
     }
 
     /**
@@ -62,7 +74,7 @@ public final class ExpiringStore<V> {
      */
     public String put(V value) throws StoreFullException {
         Objects.requireNonNull(value);
-        String key = Secrets.newToken();
+        String key = keyPrefix + Secrets.newToken();
         synchronized (putLock) {
             if (entries.size() >= maxEntries) {
                 sweep();

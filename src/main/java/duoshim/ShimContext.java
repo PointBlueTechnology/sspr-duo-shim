@@ -1,5 +1,7 @@
 package duoshim;
 
+import duoshim.cluster.Cluster;
+import duoshim.cluster.PeerClient;
 import duoshim.config.ShimConfig;
 import duoshim.duo.DuoGatewayFactory;
 import duoshim.model.IssuedCode;
@@ -42,18 +44,35 @@ public final class ShimContext {
     private final RateLimiter signPerUser;
     private final RateLimiter grantPerIp;
     private final RateLimiter grantPerUser;
+    private final Cluster cluster;
+    private final PeerClient peers;
 
+    /** Single-node context. */
     public ShimContext(ShimConfig config, DuoGatewayFactory duo, Audit audit, Clock clock) {
+        this(config, duo, audit, clock, null);
+    }
+
+    /**
+     * @param peers how this node reaches the others; required when the configuration enables
+     *              cluster mode, ignored otherwise
+     */
+    public ShimContext(ShimConfig config, DuoGatewayFactory duo, Audit audit, Clock clock, PeerClient peers) {
+        if (config.cluster() != null && peers == null) {
+            throw new IllegalArgumentException("cluster mode needs a PeerClient");
+        }
+        this.cluster = config.cluster() == null ? null : new Cluster(config.cluster(), clock);
+        this.peers = cluster == null ? null : peers;
+        String prefix = cluster == null ? "" : cluster.keyPrefix();
         this.config = config;
         this.clock = clock;
         this.duo = duo;
         this.audit = audit;
         this.clientAuthenticator = new ClientAuthenticator(config.ssprClientId(), config.ssprClientSecret());
         int max = config.storeMaxEntries();
-        this.handles = new ExpiringStore<>("handles", HANDLE_TTL, max, clock);
-        this.transactions = new ExpiringStore<>("transactions", config.transactionTtl(), max, clock);
-        this.codes = new ExpiringStore<>("codes", CODE_TTL, max, clock);
-        this.tokens = new ExpiringStore<>("tokens", TOKEN_TTL, max, clock);
+        this.handles = new ExpiringStore<>("handles", HANDLE_TTL, max, clock, prefix);
+        this.transactions = new ExpiringStore<>("transactions", config.transactionTtl(), max, clock, prefix);
+        this.codes = new ExpiringStore<>("codes", CODE_TTL, max, clock, prefix);
+        this.tokens = new ExpiringStore<>("tokens", TOKEN_TTL, max, clock, prefix);
         Duration window = config.rateLimitWindow();
         this.signPerIp = new RateLimiter(config.rateLimitSignPerIp(), window, clock);
         this.signFailuresPerIp = new RateLimiter(config.rateLimitSignFailuresPerIp(), window, clock);
@@ -94,4 +113,10 @@ public final class ShimContext {
     public RateLimiter signPerUser() { return signPerUser; }
     public RateLimiter grantPerIp() { return grantPerIp; }
     public RateLimiter grantPerUser() { return grantPerUser; }
+
+    /** Cluster routing, or null on a single node. */
+    public Cluster cluster() { return cluster; }
+
+    /** Client for forwarding to other nodes, or null on a single node. */
+    public PeerClient peers() { return peers; }
 }
