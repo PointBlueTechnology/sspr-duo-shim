@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.1.0 (2026-11-30)
 
 ### Features
 
@@ -10,6 +10,7 @@
 ### Compatibility
 
 - Without `cluster.*` settings nothing changes: no key prefix, no forwarding.
+- Cluster mode is tested with unit tests (two- and three-node clusters through the real filter and servlets) and with two Tomcat 9.0.99 nodes over HTTPS. It has not yet been tested end to end with a real Duo application and a multi-node SSPR.
 
 ## 1.0.0 (2026-11-25)
 
