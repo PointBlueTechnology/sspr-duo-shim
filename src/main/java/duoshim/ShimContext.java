@@ -97,6 +97,9 @@ public final class ShimContext {
         for (RateLimiter r : List.of(signPerIp, signFailuresPerIp, signPerUser, grantPerIp, grantPerUser)) {
             r.sweep();
         }
+        if (cluster != null) {
+            cluster.sweep();
+        }
     }
 
     public ShimConfig config() { return config; }

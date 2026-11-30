@@ -4,7 +4,7 @@
 
 ### Features
 
-- Optional active-active cluster mode, without a database: each node keeps the state it creates and forwards requests for another node's state to that node over HTTPS, signed with HMAC-SHA256 under `cluster.secret`. `/oauth/sign` runs on the username's home node, so per-username limits hold across the cluster. Configured with `cluster.nodeId`, `cluster.peers` and `cluster.secret` (plus optional `cluster.timeoutSeconds` and `cluster.trustStore`). See README ▸ Clustering ▸ Active-active.
+- Optional active-active cluster mode, without a database: each node keeps the state it creates and forwards requests for another node's state to that node over HTTPS, signed with HMAC-SHA256 under `cluster.secret`. `/oauth/sign` runs on the username's home node, so per-username limits hold across the cluster. Each signature is accepted once. Requests that would fail anyway (bad client credentials, unknown client or return address, malformed keys) are rejected without forwarding, and only the parameters each endpoint reads are sent. Configured with `cluster.nodeId`, `cluster.peers` and `cluster.secret` (plus optional `cluster.timeoutSeconds`, 5 to 30, and `cluster.trustStore`). See README ▸ Clustering ▸ Active-active.
 - `/health` names the node in cluster mode.
 
 ### Compatibility

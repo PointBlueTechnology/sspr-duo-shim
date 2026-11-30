@@ -65,6 +65,7 @@ ratelimit.grant.perIp=30
 #cluster.peers=n1=https://sspr1.internal.example.com:8443/duoshim, n2=https://sspr2.internal.example.com:8443/duoshim
 # At least 32 characters, its own value: openssl rand -base64 48
 #cluster.secret=CHANGE_ME
+# Time allowed for a forwarded request, including a call to Duo: 5 to 30 seconds (default 20).
 #cluster.timeoutSeconds=20
 #cluster.trustStore=/etc/duoshim/cluster-truststore.p12
 #cluster.trustStorePassword=CHANGE_ME

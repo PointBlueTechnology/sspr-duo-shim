@@ -11,9 +11,19 @@ public interface PeerClient {
 
     /**
      * @param base the target node's base URL (scheme, host, port, context path)
-     * @throws IOException when the node can't be reached or doesn't answer in time
+     * @throws UnreachableException when no connection could be made, so the node never saw the request
+     * @throws IOException for any other failure, including a timeout after the request was sent
      */
     Response send(URI base, Request request) throws IOException;
+
+    /** The connection itself failed: the target node cannot have received the request. */
+    final class UnreachableException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        public UnreachableException(Throwable cause) {
+            super(cause.getClass().getSimpleName(), cause);
+        }
+    }
 
     /** A forwarded request. {@code form} is the query (GET) or body (POST). */
     final class Request {

@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.net.ConnectException;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -53,6 +54,11 @@ final class TestCluster {
             nodes.put(id, n);
             peers.byBase.put(base(id), n);
         }
+    }
+
+    /** A well-formed key owned by {@code node} that no store holds. */
+    static String fakeKey(String node) {
+        return node + ".AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     }
 
     static URI base(String id) {
@@ -109,7 +115,10 @@ final class TestCluster {
     static final class LoopbackPeers implements PeerClient {
         final Map<URI, Node> byBase = new HashMap<>();
         final Set<String> down = ConcurrentHashMap.newKeySet();
+        /** Nodes that handle the request, then time out before the answer arrives. */
+        final Set<String> timeOutAfterHandling = ConcurrentHashMap.newKeySet();
         final List<String> forwarded = new ArrayList<>();
+        final List<String> forms = new ArrayList<>();
         /** The address the receiving node sees for a forwarded request (the sending node). */
         static final String PEER_ADDRESS = "10.9.9.9";
 
@@ -117,9 +126,10 @@ final class TestCluster {
         public Response send(URI base, Request request) throws IOException {
             Node target = byBase.get(base);
             if (target == null || down.contains(target.id)) {
-                throw new ConnectException("node down");
+                throw new UnreachableException(new ConnectException("node down"));
             }
             forwarded.add(request.path + "->" + target.id);
+            forms.add(request.form);
             Req req = new Req().method(request.method).path(request.path).ip(PEER_ADDRESS);
             for (String pair : request.form.isEmpty() ? new String[0] : request.form.split("&")) {
                 int eq = pair.indexOf('=');
@@ -139,6 +149,9 @@ final class TestCluster {
                 r = target.handle(req);
             } catch (Exception e) {
                 throw new IOException(e);
+            }
+            if (timeOutAfterHandling.contains(target.id)) {
+                throw new HttpTimeoutException("request timed out");
             }
             Map<String, List<String>> headers = new LinkedHashMap<>(r.headers);
             if (r.redirect != null) {

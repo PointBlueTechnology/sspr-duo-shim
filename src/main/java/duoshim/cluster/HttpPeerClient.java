@@ -6,7 +6,9 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
 import java.net.URI;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -23,6 +25,10 @@ import java.util.Map;
  * Forwards requests to other nodes over HTTPS with the JDK HTTP client. Certificates and host
  * names are verified, against {@code cluster.trustStore} when set or the JVM's default trust
  * store otherwise. Redirects are never followed: they are relayed to the browser.
+ *
+ * <p>The JDK client may resend a GET once if a pooled connection closes before any response.
+ * If the owner had already accepted the first copy, the second is refused as a replay and the
+ * user starts again; it is never processed twice.
  */
 public final class HttpPeerClient implements PeerClient {
 
@@ -75,6 +81,9 @@ public final class HttpPeerClient implements PeerClient {
         HttpResponse<InputStream> resp;
         try {
             resp = client.send(rb.build(), HttpResponse.BodyHandlers.ofInputStream());
+        } catch (ConnectException | HttpConnectTimeoutException e) {
+            // Refused, unreachable or not connected in time: nothing was sent.
+            throw new UnreachableException(e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted while forwarding", e);

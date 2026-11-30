@@ -73,6 +73,9 @@ class ClusterConfigTest {
                 .contains("more than once"));
         assertTrue(problems(cluster("n1", "n1https://a.example.test", SECRET)).contains("must be <nodeId>="));
         assertTrue(problems(cluster("n1", peers, "short")).contains("at least 32"));
+        Properties slow = cluster("n1", peers, SECRET);
+        slow.setProperty("cluster.timeoutSeconds", "31");
+        assertTrue(problems(slow).contains("between 5 and 30"));
     }
 
     @Test

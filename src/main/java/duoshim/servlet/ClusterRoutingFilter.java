@@ -3,6 +3,7 @@ package duoshim.servlet;
 import duoshim.ShimContext;
 import duoshim.cluster.Cluster;
 import duoshim.cluster.PeerClient;
+import duoshim.web.RedirectUris;
 
 import javax.servlet.Filter;
 import javax.servlet.FilterChain;
@@ -17,6 +18,7 @@ import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Logger;
 
 import static duoshim.web.Responses.errorPage;
@@ -36,6 +38,9 @@ import static duoshim.web.Responses.oauthError;
  *
  * A forwarded request carries an HMAC signature; the owner checks it, takes the client address
  * from it, and never forwards it again. If the owner can't be reached the request fails closed.
+ * Requests that would fail anyway (bad client credentials, unknown client or return address,
+ * values that aren't the shim's keys) are rejected here without forwarding, and only the
+ * parameters the target endpoint reads are sent.
  */
 public final class ClusterRoutingFilter implements Filter {
 
@@ -106,7 +111,7 @@ public final class ClusterRoutingFilter implements Filter {
             throws IOException, ServletException {
         String clientIp = req.getHeader(Cluster.H_CLIENT);
         String problem = cluster.verify(req.getHeader(Cluster.H_FROM), req.getHeader(Cluster.H_TO),
-                req.getHeader(Cluster.H_TIME), clientIp, req.getHeader(Cluster.H_SIGNATURE),
+                req.getHeader(Cluster.H_TIME), req.getHeader(Cluster.H_NONCE), clientIp, req.getHeader(Cluster.H_SIGNATURE),
                 req.getMethod(), req.getServletPath(), req.getParameterMap(),
                 req.getHeader("Authorization"), GrantServlet.readTxnCookie(req));
         if (problem != null) {
@@ -117,25 +122,41 @@ public final class ClusterRoutingFilter implements Filter {
         chain.doFilter(new ForwardedRequest(req, clientIp), resp);
     }
 
-    private static Route route(Cluster cluster, HttpServletRequest req) {
+    /**
+     * Where the request goes, or null to handle it here. Cheap local checks run first, so a request
+     * that is going to fail anyway (wrong client credentials, unknown client_id, wrong return
+     * address, a value that isn't one of the shim's keys) is rejected here and never forwarded.
+     */
+    private Route route(Cluster cluster, HttpServletRequest req) {
         String path = req.getServletPath();
         if (path == null) {
             return null;
         }
         switch (path) {
             case "/oauth/sign": {
+                // Unauthenticated: handled here, where SignServlet counts the failure for this IP.
+                if (!clientAuthenticated(req)) {
+                    return null;
+                }
                 String username = SignServlet.parseUsername(req.getParameter("data"));
                 return username == null ? null
                         : new Route("sign", cluster.homeOf(ShimServlet.userKey(username)), username, false, true);
             }
             case "/oauth/grant":
             case "/oauth/auth":
+                if (!ctx.clientAuthenticator().isClientId(req.getParameter("client_id"))
+                        || !RedirectUris.exactMatch(ctx.config().ssprRedirectUri(), req.getParameter("redirect_uri"))) {
+                    return null;
+                }
                 return new Route("grant", cluster.ownerOf(req.getParameter("parameters")), null, true, false);
             case "/duo/callback":
                 return new Route("duo_callback", cluster.ownerOf(GrantServlet.readTxnCookie(req)), null, true, false);
             case "/oauth/startover":
                 return new Route("startover", cluster.ownerOf(GrantServlet.readTxnCookie(req)), null, true, false);
             case "/oauth/token":
+                if (!clientAuthenticated(req)) {
+                    return null;
+                }
                 return new Route("token", cluster.ownerOf(req.getParameter("code")), null, false, false);
             case "/oauth/userinfo": {
                 String token = UserInfoServlet.bearer(req.getHeader("Authorization"));
@@ -149,14 +170,53 @@ public final class ClusterRoutingFilter implements Filter {
         }
     }
 
+    private boolean clientAuthenticated(HttpServletRequest req) {
+        return ctx.clientAuthenticator().authenticate(req.getHeader("Authorization"),
+                req.getParameter("client_id"), req.getParameter("client_secret"));
+    }
+
+    /** The parameters each endpoint reads. Nothing else is forwarded. */
+    static final Map<String, Set<String>> FORWARDED_PARAMS = Map.of(
+            "/oauth/sign", Set.of("data", "client_id", "client_secret"),
+            "/oauth/grant", Set.of("client_id", "redirect_uri", "response_type", "state", "parameters"),
+            "/oauth/auth", Set.of("client_id", "redirect_uri", "response_type", "state", "parameters"),
+            "/duo/callback", Set.of("state", "duo_code", "error"),
+            "/oauth/startover", Set.of("t"),
+            "/oauth/token", Set.of("code", "grant_type", "redirect_uri", "client_id", "client_secret"),
+            "/oauth/userinfo", Set.of("access_token"));
+
+    /** Largest parameter set forwarded; anything bigger is handled (and rejected) here. */
+    static final int MAX_FORWARD_FORM = 32 * 1024;
+
     private void forward(Cluster cluster, Route route, HttpServletRequest req, HttpServletResponse resp, FilterChain chain)
             throws IOException, ServletException {
         String method = req.getMethod();
         String path = req.getServletPath();
-        Map<String, String[]> params = req.getParameterMap();
         String authorization = req.getHeader("Authorization");
         String txn = GrantServlet.readTxnCookie(req);
         String ip = req.getRemoteAddr();
+
+        if (!headerValueSafe(authorization) || !headerValueSafe(txn)) {
+            ctx.audit().record(route.event, null, "invalid_header", ip);
+            if (route.browser) {
+                errorPage(resp, HttpServletResponse.SC_BAD_REQUEST, "The request was not valid.", ctx.config().ssprReturnUrl());
+            } else {
+                oauthError(resp, HttpServletResponse.SC_BAD_REQUEST, "invalid_request", null);
+            }
+            return;
+        }
+        Map<String, String[]> params = new LinkedHashMap<>();
+        Set<String> wanted = FORWARDED_PARAMS.getOrDefault(path, Set.of());
+        req.getParameterMap().forEach((k, v) -> {
+            if (wanted.contains(k)) {
+                params.put(k, v);
+            }
+        });
+        String form = Cluster.formEncode(params);
+        if (form.length() > MAX_FORWARD_FORM) {
+            chain.doFilter(req, resp);
+            return;
+        }
 
         // Only what the owner's servlets read is sent, and all of it is covered by the signature.
         Map<String, String> headers = new LinkedHashMap<>(
@@ -169,27 +229,51 @@ public final class ClusterRoutingFilter implements Filter {
         }
         PeerClient.Response answer;
         try {
-            answer = ctx.peers().send(cluster.baseUri(route.node),
-                    new PeerClient.Request(method, path, Cluster.formEncode(params), headers));
-        } catch (IOException | RuntimeException e) {
-            LOG.warning("duoshim: node " + route.node + " unreachable for " + path + ": " + e);
+            answer = ctx.peers().send(cluster.baseUri(route.node), new PeerClient.Request(method, path, form, headers));
+        } catch (PeerClient.UnreachableException e) {
+            // No connection was made, so the home node never saw this /sign: safe to handle here.
+            LOG.warning("duoshim: node " + route.node + " unreachable for " + path + ": " + e.getMessage());
             if (route.fallBackToLocal) {
                 ctx.audit().record(route.event, route.username, "home_node_unavailable", ip);
                 chain.doFilter(req, resp);
                 return;
             }
-            ctx.audit().record(route.event, route.username, "owner_node_unavailable", ip);
-            if (route.browser) {
-                errorPage(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
-                        "The verification service is temporarily unavailable. Start the password reset again.",
-                        ctx.config().ssprReturnUrl());
-            } else {
-                oauthError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "temporarily_unavailable", null);
-            }
+            ownerUnavailable(route, ip, resp);
+            return;
+        } catch (IOException | RuntimeException e) {
+            // The owner may have handled it (for example a timeout after sending), so never retry
+            // or fall back. Only the exception type is logged: messages can quote header values.
+            LOG.warning("duoshim: forwarding " + path + " to node " + route.node + " failed: " + e.getClass().getSimpleName());
+            ownerUnavailable(route, ip, resp);
             return;
         }
         LOG.fine(() -> "duoshim: forwarded " + path + " to node " + route.node + ": " + answer.status);
         relay(answer, resp);
+    }
+
+    private void ownerUnavailable(Route route, String ip, HttpServletResponse resp) throws IOException {
+        ctx.audit().record(route.event, route.username, "owner_node_unavailable", ip);
+        if (route.browser) {
+            errorPage(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+                    "The verification service is temporarily unavailable. Start the password reset again.",
+                    ctx.config().ssprReturnUrl());
+        } else {
+            oauthError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "temporarily_unavailable", null);
+        }
+    }
+
+    /** Visible ASCII, space and tab only: anything else could not be sent on as a header. */
+    static boolean headerValueSafe(String v) {
+        if (v == null) {
+            return true;
+        }
+        for (int i = 0; i < v.length(); i++) {
+            char c = v.charAt(i);
+            if (c != '\t' && (c < 0x20 || c > 0x7e)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

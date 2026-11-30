@@ -10,11 +10,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 /**
  * Active-active cluster without shared storage: every handle, transaction, code and token lives
@@ -27,14 +30,17 @@ import java.util.TreeMap;
  * the whole cluster.
  *
  * <p>Forwarded requests are authenticated with HMAC-SHA256 under {@code cluster.secret}. The
- * signature covers the sender, the intended receiver, a timestamp, the method and path, every
+ * signature covers the sender, the intended receiver, a timestamp, a random nonce, the method and path, every
  * parameter, the Authorization header, the transaction cookie and the original client address.
+ * Each signature is accepted once: a repeat within its validity window is refused.
  */
 public final class Cluster {
 
     public static final String H_FROM = "X-Duoshim-Peer-From";
     public static final String H_TO = "X-Duoshim-Peer-To";
     public static final String H_TIME = "X-Duoshim-Peer-Time";
+    /** Random per forwarded request, so two identical requests in one second still differ. */
+    public static final String H_NONCE = "X-Duoshim-Peer-Nonce";
     public static final String H_CLIENT = "X-Duoshim-Peer-Client";
     public static final String H_SIGNATURE = "X-Duoshim-Peer-Signature";
 
@@ -43,9 +49,14 @@ public final class Cluster {
 
     private static final Base64.Encoder B64URL = Base64.getUrlEncoder().withoutPadding();
 
+    /** What follows the node prefix in every key: 256 bits, base64url without padding. */
+    private static final Pattern KEY_BODY = Pattern.compile("[A-Za-z0-9_-]{43}");
+
     private final ClusterConfig config;
     private final Clock clock;
     private final byte[] key;
+    /** Signatures already accepted, until they could no longer pass the time check. */
+    private final ConcurrentHashMap<String, Instant> seen = new ConcurrentHashMap<>();
 
     public Cluster(ClusterConfig config, Clock clock) {
         this.config = Objects.requireNonNull(config);
@@ -74,13 +85,16 @@ public final class Cluster {
         return config.nodes().get(nodeId);
     }
 
-    /** The node that issued this key, or null if the key names no known node. */
+    /**
+     * The node that issued this key, or null if it isn't shaped like one of the shim's keys or
+     * names no known node. Malformed values are handled (and rejected) locally, never forwarded.
+     */
     public String ownerOf(String key) {
         if (key == null) {
             return null;
         }
         int dot = key.indexOf('.');
-        if (dot <= 0 || dot > 32) {
+        if (dot <= 0 || dot > 32 || !KEY_BODY.matcher(key.substring(dot + 1)).matches()) {
             return null;
         }
         String id = key.substring(0, dot);
@@ -113,9 +127,11 @@ public final class Cluster {
         Map<String, String> h = new LinkedHashMap<>();
         h.put(H_FROM, from);
         h.put(H_TO, to);
+        String nonce = duoshim.store.Secrets.newToken();
         h.put(H_TIME, time);
+        h.put(H_NONCE, nonce);
         h.put(H_CLIENT, clientIp);
-        h.put(H_SIGNATURE, sign(canonical(from, to, time, method, path, params, authorization, txnCookie, clientIp)));
+        h.put(H_SIGNATURE, sign(canonical(from, to, time, nonce, method, path, params, authorization, txnCookie, clientIp)));
         return h;
     }
 
@@ -123,10 +139,10 @@ public final class Cluster {
      * Checks a forwarded request. Returns null when it is authentic and meant for this node,
      * otherwise a short reason for the audit log.
      */
-    public String verify(String from, String to, String time, String clientIp, String signature,
+    public String verify(String from, String to, String time, String nonce, String clientIp, String signature,
                          String method, String path, Map<String, String[]> params,
                          String authorization, String txnCookie) {
-        if (from == null || to == null || time == null || clientIp == null || signature == null) {
+        if (from == null || to == null || time == null || nonce == null || clientIp == null || signature == null) {
             return "peer_headers_incomplete";
         }
         if (!config.nodes().containsKey(from) || isSelf(from)) {
@@ -144,10 +160,26 @@ public final class Cluster {
         if (Math.abs(clock.instant().getEpochSecond() - seconds) > MAX_SKEW.toSeconds()) {
             return "peer_stale";
         }
-        String expected = sign(canonical(from, to, time, method, path, params, authorization, txnCookie, clientIp));
+        String expected = sign(canonical(from, to, time, nonce, method, path, params, authorization, txnCookie, clientIp));
         byte[] a = signature.getBytes(StandardCharsets.UTF_8);
         byte[] b = expected.getBytes(StandardCharsets.UTF_8);
-        return MessageDigest.isEqual(a, b) ? null : "peer_bad_signature";
+        if (!MessageDigest.isEqual(a, b)) {
+            return "peer_bad_signature";
+        }
+        // Accept each signature once. It passes the time check only until time + MAX_SKEW, so it
+        // needs remembering just that long (at most two minutes after it arrives).
+        Instant keepUntil = Instant.ofEpochSecond(seconds).plus(MAX_SKEW).plusSeconds(1);
+        return seen.putIfAbsent(expected, keepUntil) == null ? null : "peer_replayed";
+    }
+
+    /** Forgets signatures that can no longer pass the time check. */
+    public void sweep() {
+        Instant now = clock.instant();
+        seen.values().removeIf(until -> !now.isBefore(until));
+    }
+
+    int rememberedSignatures() {
+        return seen.size();
     }
 
     /**
@@ -169,11 +201,11 @@ public final class Cluster {
         return sb.toString();
     }
 
-    static String canonical(String from, String to, String time, String method, String path, Map<String, String[]> params,
-                            String authorization, String txnCookie, String clientIp) {
+    static String canonical(String from, String to, String time, String nonce, String method, String path,
+                            Map<String, String[]> params, String authorization, String txnCookie, String clientIp) {
         // Each variable field is length-prefixed, so no value can shift text into its neighbour.
         StringBuilder sb = new StringBuilder("duoshim-peer-v1");
-        for (String f : new String[]{from, to, time, method, path, formEncode(params), authorization, txnCookie, clientIp}) {
+        for (String f : new String[]{from, to, time, nonce, method, path, formEncode(params), authorization, txnCookie, clientIp}) {
             String v = f == null ? "" : f;
             sb.append('\n').append(f == null ? -1 : v.length()).append(':').append(v);
         }

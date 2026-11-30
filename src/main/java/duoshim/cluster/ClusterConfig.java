@@ -25,6 +25,7 @@ public final class ClusterConfig {
     static final int MIN_SECRET_LENGTH = 32;
     static final int DEFAULT_TIMEOUT_SECONDS = 20;
     static final int MIN_TIMEOUT_SECONDS = 5;
+    static final int MAX_TIMEOUT_SECONDS = 30;
 
     private final String nodeId;
     private final Map<String, URI> nodes;
@@ -117,8 +118,8 @@ public final class ClusterConfig {
         if (t != null) {
             try {
                 timeoutSeconds = Integer.parseInt(t);
-                if (timeoutSeconds < MIN_TIMEOUT_SECONDS) {
-                    problems.add("cluster.timeoutSeconds must be at least " + MIN_TIMEOUT_SECONDS);
+                if (timeoutSeconds < MIN_TIMEOUT_SECONDS || timeoutSeconds > MAX_TIMEOUT_SECONDS) {
+                    problems.add("cluster.timeoutSeconds must be between " + MIN_TIMEOUT_SECONDS + " and " + MAX_TIMEOUT_SECONDS);
                 }
             } catch (NumberFormatException ex) {
                 problems.add("cluster.timeoutSeconds must be a whole number");

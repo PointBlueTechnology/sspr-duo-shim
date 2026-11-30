@@ -231,9 +231,13 @@ Turn it on by adding `cluster.*` settings. Without them the shim runs as a singl
 
 So one user's whole reset runs on that user's home node, whichever node the load balancer picks for each step.
 
-- **Rate limits.** The per-username limits on `/sign` and `/oauth/auth` (the Duo push-flood protection) are counted on the home node, so they hold across the whole cluster. Per-IP limits are counted on each node, so one address can reach up to *N* times `ratelimit.grant.perIp` and `ratelimit.sign.perIp` across *N* nodes. Lower them if that matters.
-- **Forwarding security.** A forwarded request carries an HMAC-SHA256 signature made with `cluster.secret`. The signature covers the sending and receiving node, a timestamp (±60 s), the method and path, every parameter, the `Authorization` header, the transaction cookie and the original client address. The owner checks it before doing anything, takes the client address from it for rate limits and the audit log, and never forwards a forwarded request again. A request with bad or missing peer headers gets 403 and an audit line `event=cluster result=peer_…`.
-- **When the owner is down.** Requests for state on a node that can't be reached fail closed. The browser gets *temporarily unavailable, start the password reset again*; SSPR gets 503 `temporarily_unavailable`; the audit result is `owner_node_unavailable`. New resets keep working. `/sign` for a user whose home node is down is handled by the node that received it (audit `home_node_unavailable`). That user's per-username limit is then counted on that node until the home node is back.
+- **Rate limits.** The per-username limits on `/sign` and `/oauth/auth` (the Duo push-flood protection) are counted on the home node, so they hold across the whole cluster. Per-IP limits are counted on each node, so one address can reach up to *N* times `ratelimit.grant.perIp`, `ratelimit.sign.perIp` and `ratelimit.sign.failuresPerIp` across *N* nodes. Lower them if that matters.
+- **Forwarding security.**
+  - Requests that are going to fail anyway are rejected on the node that received them and never forwarded: `/oauth/sign` and `/oauth/token` with wrong client credentials (failed `/sign` attempts are counted there, per IP), `/oauth/auth` with an unknown `client_id` or return address, and values that aren't shaped like one of the shim's keys.
+  - Only the parameters the target endpoint reads are forwarded.
+  - A forwarded request carries an HMAC-SHA256 signature made with `cluster.secret`. It covers the sending and receiving node, a timestamp (±60 s), a random nonce, the method and path, every forwarded parameter, the `Authorization` header, the transaction cookie and the original client address.
+  - The owner checks the signature before doing anything, accepts each signature only once, takes the client address from it for rate limits and the audit log, and never forwards a forwarded request again. A request with bad, repeated or missing peer headers gets 403 and an audit line `event=cluster result=peer_…`.
+- **When the owner is down.** Requests for state on a node that can't be reached fail closed. The browser gets *temporarily unavailable, start the password reset again*; SSPR gets 503 `temporarily_unavailable`; the audit result is `owner_node_unavailable`. New resets keep working. `/sign` for a user whose home node can't be **connected to** is handled by the node that received it (audit `home_node_unavailable`), and that user's per-username limit is then counted on that node until the home node is back. Any other failure, such as a timeout after the request was sent, fails closed without that fallback, because the home node may already have handled it.
 
 **Configuration.** Use the same `duoshim.properties` on every node, apart from `cluster.nodeId`:
 
@@ -244,7 +248,7 @@ cluster.nodeId=n1
 cluster.peers=n1=https://sspr1.internal.example.com:8443/duoshim, n2=https://sspr2.internal.example.com:8443/duoshim
 # Shared by all nodes, at least 32 characters: openssl rand -base64 48
 cluster.secret=...
-# Optional: time allowed for a forwarded request, including a call to Duo (default 20, minimum 5).
+# Optional: time allowed for a forwarded request, including a call to Duo (default 20, 5 to 30).
 #cluster.timeoutSeconds=20
 # Optional: trust store (PKCS12 or JKS) for the peers' certificates; default is the JVM's trust store.
 #cluster.trustStore=/etc/duoshim/cluster-truststore.p12
@@ -383,8 +387,8 @@ Start with the shim's audit log (`event=… user="…" result=… ip=…`) and `
 | SSPR: *oauth server username does not match previously identified user* | The injected value resolves, through SSPR's LDAP Username Search Filter, to a different DN than the one the search page found | Use an attribute the username search filter matches (for example `cn`). |
 | SSPR: token error 400; audit `invalid_grant` | Code older than 60 s, or the redirect URI SSPR sent differs | Check clock and load; check Site URL. |
 | HTTP 429 or *Too many attempts* | Rate limit reached | Wait for `ratelimit.windowSeconds`, or tune the limits. |
-| Cluster mode: shim page *temporarily unavailable*, or SSPR token/userinfo error 503; audit `owner_node_unavailable` on the receiving node | The node that owns this reset is down or unreachable from the receiving node | Check that node, its `cluster.peers` URL, the firewall and TLS trust (`catalina.out` shows `node … unreachable` with the reason). Affected users start again. |
-| Cluster mode: 403 on forwarded requests; audit `event=cluster result=peer_…` on the receiving node | `peer_bad_signature`: different `cluster.secret`. `peer_stale`: clocks more than 60 s apart. `peer_wrong_target`: a peer URL points at the load balancer or the wrong node. `peer_unknown`: the sender isn't in this node's `cluster.peers`. | Make `cluster.secret` and `cluster.peers` identical on all nodes; fix NTP; point each peer URL at its own node. |
+| Cluster mode: shim page *temporarily unavailable*, or SSPR token/userinfo error 503; audit `owner_node_unavailable` on the receiving node | The node that owns this reset is down or unreachable from the receiving node | Check that node, its `cluster.peers` URL, the firewall and TLS trust. `catalina.out` shows `node … unreachable` or `forwarding … failed` with the exception type, for example `ConnectException` or `SSLHandshakeException`. Affected users start again. |
+| Cluster mode: 403 on forwarded requests; audit `event=cluster result=peer_…` on the receiving node | `peer_bad_signature`: different `cluster.secret`. `peer_stale`: clocks more than 60 s apart. `peer_wrong_target`: a peer URL points at the load balancer or the wrong node. `peer_unknown`: the sender isn't in this node's `cluster.peers`. `peer_replayed`: a signed request arrived twice (rare after a dropped connection; anything else is suspicious). | Make `cluster.secret` and `cluster.peers` identical on all nodes; fix NTP; point each peer URL at its own node. |
 | Cluster mode: startup aborted, *cluster.peers URL for this node … has path …* | This node's own `cluster.peers` URL doesn't end with the context path the shim is deployed at | Fix the URL, or deploy under the same context path on every node. |
 
 ## SSPR compatibility
