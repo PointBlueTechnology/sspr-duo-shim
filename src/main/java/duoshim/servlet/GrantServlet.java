@@ -106,6 +106,8 @@ public final class GrantServlet extends ShimServlet {
         String previousTxn = readTxnCookie(req);
         boolean repeat = previousTxn != null;
         if (repeat) {
+            // In cluster mode the old transaction may belong to another node; it is then left to
+            // expire. It can't complete either way: this browser's cookie now names the new one.
             ctx.transactions().consume(previousTxn);
         }
 

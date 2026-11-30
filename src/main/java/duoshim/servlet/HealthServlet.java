@@ -24,7 +24,9 @@ import static duoshim.web.Responses.json;
  *       200 when it is, 503 when it isn't. The Duo result is cached for {@link #DUO_CACHE} so
  *       frequent probes can't turn into a flood of calls to Duo.</li>
  * </ul>
- * Reveals nothing beyond up/down. Not audited (load balancers poll it constantly).
+ * In cluster mode the body also names the node that answered ({@code "node":"n1"}), which helps
+ * when checking load-balancer routing. Reveals nothing else. Not audited (load balancers poll it
+ * constantly).
  */
 public final class HealthServlet extends ShimServlet {
 
@@ -57,13 +59,21 @@ public final class HealthServlet extends ShimServlet {
         Map<String, String> body = new LinkedHashMap<>();
         if (!"1".equals(req.getParameter("duo"))) {
             body.put("status", "ok");
+            addNode(body);
             json(resp, HttpServletResponse.SC_OK, body);
             return;
         }
         boolean duoUp = duoUp();
         body.put("status", duoUp ? "ok" : "degraded");
         body.put("duo", duoUp ? "ok" : "unavailable");
+        addNode(body);
         json(resp, duoUp ? HttpServletResponse.SC_OK : HttpServletResponse.SC_SERVICE_UNAVAILABLE, body);
+    }
+
+    private void addNode(Map<String, String> body) {
+        if (ctx().cluster() != null) {
+            body.put("node", ctx().cluster().nodeId());
+        }
     }
 
     private boolean duoUp() {
