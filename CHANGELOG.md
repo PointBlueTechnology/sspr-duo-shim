@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0 (unreleased)
+
+### Features
+
+- Optional active-active cluster mode, without a database: each node keeps the state it creates and forwards requests for another node's state to that node over HTTPS, signed with HMAC-SHA256 under `cluster.secret`. `/oauth/sign` runs on the username's home node, so per-username limits hold across the cluster. Configured with `cluster.nodeId`, `cluster.peers` and `cluster.secret` (plus optional `cluster.timeoutSeconds` and `cluster.trustStore`). See README ▸ Clustering ▸ Active-active.
+- `/health` names the node in cluster mode.
+
+### Compatibility
+
+- Without `cluster.*` settings nothing changes: no key prefix, no forwarding.
+
 ## 1.0.0 (2026-11-25)
 
 First release. An OAuth shim that lets OpenText (NetIQ) SSPR Forgotten Password verify users with the Duo Universal Prompt (Web SDK v4, second factor only), using SSPR's *External OAuth Authentication* method. SSPR itself is not modified.

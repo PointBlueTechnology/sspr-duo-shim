@@ -55,3 +55,16 @@ ratelimit.grant.perIp=30
 #cookie.secure=true
 # Upper bound on entries per in-memory store (minimum 100).
 #store.maxEntries=10000
+
+# --- Optional: active-active cluster (README > Clustering > Active-active) ---------------------
+# Leave all of these out for a single node or an active/standby pair. Setting any cluster.* key
+# turns cluster mode on; then nodeId, peers and secret are required. Same values on every node
+# except cluster.nodeId.
+#cluster.nodeId=n1
+# Every node, this one included, each URL reaching that node directly (not the load balancer):
+#cluster.peers=n1=https://sspr1.internal.example.com:8443/duoshim, n2=https://sspr2.internal.example.com:8443/duoshim
+# At least 32 characters, its own value: openssl rand -base64 48
+#cluster.secret=CHANGE_ME
+#cluster.timeoutSeconds=20
+#cluster.trustStore=/etc/duoshim/cluster-truststore.p12
+#cluster.trustStorePassword=CHANGE_ME

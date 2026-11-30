@@ -10,7 +10,7 @@ SSPR's *External OAuth Authentication* verification method expects an OAuth serv
 - [Duo setup](docs/DUO-SETUP.md) (separate page)
 - [SSPR Forgotten Password settings](#sspr-forgotten-password-settings)
 - [Network requirements](#network-requirements)
-- [Clustering](#clustering) and [active/standby](#high-availability-activestandby)
+- [Clustering](#clustering): [active-active](#active-active-cluster-mode) or [active/standby](#high-availability-activestandby)
 - [Upgrades](#upgrades)
 - [Troubleshooting](#troubleshooting)
 - [SSPR compatibility](#sspr-compatibility)
@@ -199,16 +199,87 @@ The shim never returns an `id_token`. That keeps SSPR 4.8 out of its OIDC branch
 | SSPR server | Shim's **public** URL (`{base}/duoshim/...`), HTTPS | `/sign`, `/token`, `/userinfo` are server-to-server calls to the URLs configured in SSPR. When SSPR and the shim share a server, that server must be able to reach its **own public host name** (DNS and NAT hairpin, or a hosts-file entry pointing it at itself). When the shim runs elsewhere, SSPR's server needs a route to the shim's host and port. |
 | Shim server | `duo.apiHost`:443 | Health check and code exchange. Duo's CAs are pinned, so no TLS interception. |
 | Browsers | Shim public URL, `duo.apiHost` | Prompt start, Universal Prompt, callback. |
+| Each shim node (cluster mode only) | Every other node's `cluster.peers` URL, HTTPS | Forwarding requests to the node that owns their state. See [Active-active](#active-active-cluster-mode). |
 
 The host name in the **OAuth Login URL** and the host name in `duo.redirectUri` must be the **same**. Both are the shim's own URLs: the transaction cookie set at `/oauth/auth` is host-specific, limited to the shim's path, and must come back on `/duo/callback`. SSPR's own host name (its Site URL) does **not** have to match. The shim can live on a different host, or even a different domain, because the hops from SSPR to the shim, to Duo, and back are all normal top-level navigations, which carry `SameSite=Lax` cookies.
 
 ## Clustering
 
-**The shim keeps all state in memory on one node.** The SSPR server calls `/sign`, `/token` and `/userinfo`, which carry no browser cookie. The browser calls `/oauth/auth` and `/duo/callback`. All five must reach the **same shim instance**, and sticky sessions cannot arrange that for the server-to-server calls.
+Out of the box the shim keeps its state (handles, Duo transactions, codes, tokens and rate-limit counters) in memory on one node. There are two ways to run more than one node, neither of which needs a database:
 
-- **Supported:** one shim instance at a time, either on its own or as an [active/standby pair](#high-availability-activestandby). Every SSPR node points at the same shim URL, so this works with a clustered SSPR.
-- **Not supported as built:** several shim instances serving traffic at once (active/active). That needs a shared store, for example PostgreSQL or Redis with an atomic get-and-delete, so codes stay single use. The state is confined to `duoshim.store.ExpiringStore` and `RateLimiter`, so that is a contained change.
-- A restart or failover drops in-flight resets. Those users see a shim error page (the shim fails closed) and start the reset again.
+- **[Active-active](#active-active-cluster-mode)** (optional cluster mode): every node serves traffic. Each node keeps what it creates and forwards requests for another node's state to that node.
+- **[Active/standby](#high-availability-activestandby)**: one node serves traffic; a load balancer or floating IP moves to the standby when the active one fails.
+
+Either way, every SSPR node points at the same public shim URL, so both work with a clustered SSPR. A node that stops (crash, restart, failover) takes its in-flight resets with it. Those users get a shim error page (the shim fails closed) and start again. SSPR behaves the same way, because it keeps forgotten-password progress in its own node-local session.
+
+### Active-active (cluster mode)
+
+Turn it on by adding `cluster.*` settings. Without them the shim runs as a single node, exactly as before.
+
+**How it works.**
+- Every handle, transaction cookie, code and token a node issues starts with that node's id, for example `n2.Kx3…`. That node is its owner, and the value exists nowhere else.
+- When a request carries a value owned by another node, the receiving node forwards the request to the owner over HTTPS and passes the answer back. The browser and SSPR see a normal response.
+
+| Request | Handled by |
+|---|---|
+| `/oauth/sign` (SSPR) | The user's **home node**, chosen by hashing the username over the node list. Every node computes the same home. |
+| `/oauth/auth`, `/oauth/grant` (browser) | The node that issued the handle (the home node). |
+| `/duo/callback`, `/oauth/startover` (browser) | The node that issued the transaction cookie. |
+| `/oauth/token` (SSPR) | The node that issued the code. |
+| `/oauth/userinfo` (SSPR) | The node that issued the access token. |
+| `/health` | Always the node that received it. |
+
+So one user's whole reset runs on that user's home node, whichever node the load balancer picks for each step.
+
+- **Rate limits.** The per-username limits on `/sign` and `/oauth/auth` (the Duo push-flood protection) are counted on the home node, so they hold across the whole cluster. Per-IP limits are counted on each node, so one address can reach up to *N* times `ratelimit.grant.perIp` and `ratelimit.sign.perIp` across *N* nodes. Lower them if that matters.
+- **Forwarding security.** A forwarded request carries an HMAC-SHA256 signature made with `cluster.secret`. The signature covers the sending and receiving node, a timestamp (±60 s), the method and path, every parameter, the `Authorization` header, the transaction cookie and the original client address. The owner checks it before doing anything, takes the client address from it for rate limits and the audit log, and never forwards a forwarded request again. A request with bad or missing peer headers gets 403 and an audit line `event=cluster result=peer_…`.
+- **When the owner is down.** Requests for state on a node that can't be reached fail closed. The browser gets *temporarily unavailable, start the password reset again*; SSPR gets 503 `temporarily_unavailable`; the audit result is `owner_node_unavailable`. New resets keep working. `/sign` for a user whose home node is down is handled by the node that received it (audit `home_node_unavailable`). That user's per-username limit is then counted on that node until the home node is back.
+
+**Configuration.** Use the same `duoshim.properties` on every node, apart from `cluster.nodeId`:
+
+```properties
+# This node's id: 1 to 32 lower-case letters, digits or '-'.
+cluster.nodeId=n1
+# Every node, this one included: <nodeId>=<https URL of that node's shim>. Comma-separated.
+cluster.peers=n1=https://sspr1.internal.example.com:8443/duoshim, n2=https://sspr2.internal.example.com:8443/duoshim
+# Shared by all nodes, at least 32 characters: openssl rand -base64 48
+cluster.secret=...
+# Optional: time allowed for a forwarded request, including a call to Duo (default 20, minimum 5).
+#cluster.timeoutSeconds=20
+# Optional: trust store (PKCS12 or JKS) for the peers' certificates; default is the JVM's trust store.
+#cluster.trustStore=/etc/duoshim/cluster-truststore.p12
+#cluster.trustStorePassword=...
+```
+
+**Requirements.**
+- **Each peer URL reaches that node directly**, not the load balancer. A forward that lands on the wrong node is refused (`peer_wrong_target`).
+- **Peer URLs use HTTPS.** The certificate must be trusted (by the JVM, or by `cluster.trustStore`) and match the host name in the URL; Java checks both. To trust an internal CA without changing the JVM's trust store:
+  `keytool -importcert -alias internal-ca -file ca.pem -keystore /etc/duoshim/cluster-truststore.p12 -storetype PKCS12`
+  Give the file the same ownership and mode as `duoshim.properties`.
+- **Every node can reach every other node** on its Tomcat HTTPS port. No other ports are used.
+- **Same context path** (for example `/duoshim`) on every node: the cookie path and the *Start over* link come from the owner node. At startup each node checks that its own `cluster.peers` URL ends with its context path.
+- **Clocks in sync** (NTP) to well within 60 seconds.
+- **Same node list everywhere.** To add or remove a node, update `cluster.peers` on every node and restart them one at a time. While the lists differ, some users have two home nodes and their per-username limit is split between them; nothing else is affected.
+- **`cluster.secret` must be its own value**, not the SSPR or Duo secret. Change it on all nodes together: while nodes disagree, forwarded requests are refused and resets that need them fail.
+
+**Load balancer.** Any balancing works for `/duoshim/*`, round robin included, with a health check on each node's `/duoshim/health`. In cluster mode the health response also names the node (`{"status":"ok","node":"n1"}`), which helps when checking routing. SSPR itself still needs sticky sessions for `/sspr/*`.
+
+```haproxy
+backend duoshim
+    balance roundrobin
+    option httpchk GET /duoshim/health
+    http-check expect status 200
+    server shim1 10.0.0.11:8443 ssl verify required ca-file /etc/haproxy/lab-ca.pem check
+    server shim2 10.0.0.12:8443 ssl verify required ca-file /etc/haproxy/lab-ca.pem check
+```
+
+**Logs.** Each step is audited on the node that handled it, with the browser's or SSPR's address, so a user's reset appears in their home node's audit log. Forwarding itself is logged at `FINE` on the `duoshim` logger. Set `duoshim.level = FINE` in Tomcat's `logging.properties` to see it while testing.
+
+**Test it before relying on it.**
+1. Check `/duoshim/health` on each node directly; each names itself.
+2. Complete a few resets for different users. Each user's events appear in one node's audit log (their home node), whichever node the load balancer picked.
+3. Stop one node and complete a reset for a user whose home is the stopped node. The `/sign` step runs on the surviving node (`home_node_unavailable`).
+4. Start a reset, stop its home node mid-way, and confirm the user gets the *temporarily unavailable* page and can start again.
 
 ### High availability (active/standby)
 
@@ -312,6 +383,9 @@ Start with the shim's audit log (`event=… user="…" result=… ip=…`) and `
 | SSPR: *oauth server username does not match previously identified user* | The injected value resolves, through SSPR's LDAP Username Search Filter, to a different DN than the one the search page found | Use an attribute the username search filter matches (for example `cn`). |
 | SSPR: token error 400; audit `invalid_grant` | Code older than 60 s, or the redirect URI SSPR sent differs | Check clock and load; check Site URL. |
 | HTTP 429 or *Too many attempts* | Rate limit reached | Wait for `ratelimit.windowSeconds`, or tune the limits. |
+| Cluster mode: shim page *temporarily unavailable*, or SSPR token/userinfo error 503; audit `owner_node_unavailable` on the receiving node | The node that owns this reset is down or unreachable from the receiving node | Check that node, its `cluster.peers` URL, the firewall and TLS trust (`catalina.out` shows `node … unreachable` with the reason). Affected users start again. |
+| Cluster mode: 403 on forwarded requests; audit `event=cluster result=peer_…` on the receiving node | `peer_bad_signature`: different `cluster.secret`. `peer_stale`: clocks more than 60 s apart. `peer_wrong_target`: a peer URL points at the load balancer or the wrong node. `peer_unknown`: the sender isn't in this node's `cluster.peers`. | Make `cluster.secret` and `cluster.peers` identical on all nodes; fix NTP; point each peer URL at its own node. |
+| Cluster mode: startup aborted, *cluster.peers URL for this node … has path …* | This node's own `cluster.peers` URL doesn't end with the context path the shim is deployed at | Fix the URL, or deploy under the same context path on every node. |
 
 ## SSPR compatibility
 
